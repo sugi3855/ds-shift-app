@@ -2169,7 +2169,7 @@ function StaffManagePage({ staffList, groups, onAddStaff, onUpdateStaff, onDelet
 }
 
 // ─── GROUP MANAGEMENT ────────────────────────────────────
-function GroupManagePage({ groups, onAddGroup, onUpdateGroup, onDeleteGroup, onReorder, onBack }) {
+function GroupManagePage({ groups, staffList, onAddGroup, onUpdateGroup, onDeleteGroup, onReorder, onBack }) {
   const [newName, setNewName] = useState("");
   const [addError, setAddError] = useState("");
   const [editId, setEditId] = useState(null);
@@ -2187,6 +2187,14 @@ function GroupManagePage({ groups, onAddGroup, onUpdateGroup, onDeleteGroup, onR
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
 
   const deleteGroup = (id) => {
+    // Guard: do not delete a group that still has staff (would orphan them)
+    const members = (staffList || []).filter((s) => s.group === id);
+    if (members.length > 0) {
+      const gname = groups.find((g) => g.id === id)?.name || "この店舗";
+      notify(`「${gname}」には${members.length}名のスタッフが所属しています。先に各スタッフを別の店舗へ移動してから削除してください。`, "error");
+      setConfirmDeleteId(null);
+      return;
+    }
     if (confirmDeleteId === id) {
       onDeleteGroup(id);
       setConfirmDeleteId(null);
@@ -2956,6 +2964,7 @@ export default function App() {
       {page === "groupManage" && (
         <GroupManagePage
           groups={groups}
+          staffList={staffList}
           onAddGroup={addGroup}
           onUpdateGroup={updateGroup}
           onDeleteGroup={deleteGroup}
