@@ -39,6 +39,30 @@ const getFullName = (staff) => {
   return staff.name || "";
 };
 
+// Month-scoped key for paren/event overrides (avoids overrides leaking across months)
+const ovKey = (groupId, year, month, day, staffId) => `${groupId}_${year}-${month}_${day}_${staffId}`;
+
+// Whether to render a name in parentheses. Own-group: only when explicitly overridden.
+// Other-group: parens by default, removed when overridden.
+const showParen = (isOtherGroup, overridden) => (isOtherGroup ? !overridden : overridden);
+
+// HTML escape — required when building the downloadable PDF HTML by string concatenation
+const escapeHtml = (s) =>
+  String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+// ─── Toast notifications ─────────────────────────────────
+// Lightweight pub/sub so any handler can surface success/failure to the user.
+let _toastListeners = [];
+const notify = (message, type = "error") => {
+  const toast = { id: genId(), message, type };
+  _toastListeners.forEach((fn) => fn(toast));
+};
+
 const now = new Date();
 const currentYear = now.getFullYear();
 const currentMonth = now.getMonth() + 1;
@@ -93,9 +117,9 @@ const api = {
 // Convert DB row to app staff format
 const dbToStaff = (row) => ({
   id: row.id,
-  lastName: row.last_name,
+  lastName: row.last_name || "",
   firstName: row.first_name || "",
-  name: `${row.last_name} ${row.first_name || ""}`.trim(),
+  name: [row.last_name, row.first_name].filter(Boolean).join(" "),
   phone: row.phone || "",
   group: row.group,
 });
@@ -110,18 +134,22 @@ const dbShiftsToMap = (rows) => {
   return map;
 };
 
-// Convert paren_overrides rows to app format map
+// Convert paren_overrides rows to app format map (month-scoped)
 const dbParenToMap = (rows) => {
   const map = {};
-  rows.forEach((r) => { map[`${r.view_group}_${r.day}_${r.staff_id}`] = true; });
+  rows.forEach((r) => {
+    if (r.year == null || r.month == null) return; // legacy rows (before year/month columns) are ignored
+    map[ovKey(r.view_group, r.year, r.month, r.day, r.staff_id)] = true;
+  });
   return map;
 };
 
-// Convert event_overrides rows to app format map (keyed by all groups dynamically)
+// Convert event_overrides rows to app format map (keyed by all groups dynamically, month-scoped)
 const dbEventToMap = (rows, groupIds) => {
   const map = {};
   rows.forEach((r) => {
-    groupIds.forEach((gid) => { map[`${gid}_${r.day}_${r.staff_id}`] = true; });
+    if (r.year == null || r.month == null) return;
+    groupIds.forEach((gid) => { map[ovKey(gid, r.year, r.month, r.day, r.staff_id)] = true; });
   });
   return map;
 };
@@ -320,6 +348,53 @@ function MonthSelector({ year, month, onChange }) {
   );
 }
 
+// ─── TOAST CONTAINER ─────────────────────────────────────
+function ToastContainer() {
+  const [toasts, setToasts] = useState([]);
+  useEffect(() => {
+    const fn = (t) => {
+      setToasts((prev) => [...prev, t]);
+      setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== t.id)), 4500);
+    };
+    _toastListeners.push(fn);
+    return () => { _toastListeners = _toastListeners.filter((x) => x !== fn); };
+  }, []);
+
+  const colors = {
+    error: { bg: "#FEF2F2", border: "#FECACA", color: "#B91C1C", icon: "⚠️" },
+    success: { bg: "#F0FDF4", border: "#BBF7D0", color: "#15803D", icon: "✅" },
+    info: { bg: "#EFF6FF", border: "#BFDBFE", color: "#1D4ED8", icon: "ℹ️" },
+  };
+
+  return (
+    <div
+      className="no-print"
+      style={{ position: "fixed", left: 0, right: 0, bottom: 16, display: "flex", flexDirection: "column", alignItems: "center", gap: 8, zIndex: 9999, pointerEvents: "none", padding: "0 12px" }}
+      aria-live="polite"
+      role="status"
+    >
+      {toasts.map((t) => {
+        const c = colors[t.type] || colors.info;
+        return (
+          <div
+            key={t.id}
+            className="pop-in"
+            style={{
+              maxWidth: 420, width: "100%", background: c.bg, border: `1.5px solid ${c.border}`,
+              color: c.color, borderRadius: 10, padding: "12px 16px", fontSize: 14, fontWeight: 600,
+              boxShadow: "0 4px 16px rgba(0,0,0,0.15)", display: "flex", alignItems: "center", gap: 8,
+              pointerEvents: "auto",
+            }}
+          >
+            <span style={{ fontSize: 16 }}>{c.icon}</span>
+            <span>{t.message}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // ─── TOP PAGE ────────────────────────────────────────────
 function TopPage({ onNavigate }) {
   return (
@@ -429,6 +504,14 @@ function StaffSelectPage({ staffList, groups, onSelect, onBack }) {
 function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, onChangeMonth, deadline, isLocked }) {
   const days = getDaysInMonth(year, month);
   const [shifts, setShifts] = useState({});
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async () => {
+    if (isLocked || submitting) return;
+    setSubmitting(true);
+    const ok = await onSubmit(shifts);
+    if (!ok) setSubmitting(false); // on success the page navigates away
+  };
 
   useEffect(() => {
     if (existingShifts) setShifts(existingShifts);
@@ -501,6 +584,8 @@ function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, 
                 <button
                   key={d}
                   onClick={() => toggle(d)}
+                  aria-pressed={!!val}
+                  aria-label={`${month}月${d}日（${getDayOfWeek(year, month, d)}）${val ? "出勤" : "未入力"}`}
                   style={{
                     display: "flex",
                     flexDirection: "column",
@@ -510,7 +595,7 @@ function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, 
                     borderRadius: 8,
                     border: val ? `2px solid ${st.color}` : "1.5px solid #E2E8F0",
                     background: val ? st.bg : weekend ? "#FAFAFA" : "#FFFFFF",
-                    cursor: "pointer",
+                    cursor: isLocked ? "default" : "pointer",
                     fontFamily: "inherit",
                     transition: "all 0.1s",
                     minHeight: 56,
@@ -537,11 +622,11 @@ function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, 
         </div>
 
         <button
-          style={{ ...styles.btn(isLocked ? "#94A3B8" : "#2563EB"), width: "100%", cursor: isLocked ? "not-allowed" : "pointer" }}
-          onClick={() => !isLocked && onSubmit(shifts)}
-          disabled={isLocked}
+          style={{ ...styles.btn(isLocked || submitting ? "#94A3B8" : "#2563EB"), width: "100%", cursor: isLocked || submitting ? "not-allowed" : "pointer" }}
+          onClick={handleSubmit}
+          disabled={isLocked || submitting}
         >
-          {isLocked ? "🔒 提出期限が過ぎています" : "✓ シフトを提出する"}
+          {isLocked ? "🔒 提出期限が過ぎています" : submitting ? "送信中..." : "✓ シフトを提出する"}
         </button>
       </div>
     </>
@@ -595,10 +680,11 @@ function AdminLoginPage({ onLogin, onBack, adminPass }) {
           </div>
 
           <div style={{ marginBottom: 16 }}>
-            <label style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
+            <label htmlFor="admin-pass" style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
               パスワード
             </label>
             <input
+              id="admin-pass"
               type="password"
               style={styles.input}
               value={pass}
@@ -606,15 +692,12 @@ function AdminLoginPage({ onLogin, onBack, adminPass }) {
               onKeyDown={(e) => e.key === "Enter" && handleLogin()}
               placeholder="パスワードを入力"
             />
-            {error && <div style={{ color: "#EF4444", fontSize: 13, marginTop: 6 }}>{error}</div>}
+            {error && <div role="alert" style={{ color: "#EF4444", fontSize: 13, marginTop: 6 }}>{error}</div>}
           </div>
 
           <button style={{ ...styles.btn("#2563EB"), width: "100%" }} onClick={handleLogin}>
             ログイン
           </button>
-          <p style={{ fontSize: 12, color: "#94A3B8", textAlign: "center", marginTop: 12 }}>
-            初期パスワード: admin1234
-          </p>
         </div>
       </div>
     </>
@@ -627,6 +710,8 @@ function AdminDashboard({ staffList, shiftsData, year, month, onChangeMonth, onN
 
   const dlKey = `${year}-${month}`;
   const currentDeadline = deadlines[dlKey] || "";
+  const _t = new Date();
+  const todayStr = `${_t.getFullYear()}-${String(_t.getMonth() + 1).padStart(2, "0")}-${String(_t.getDate()).padStart(2, "0")}`;
 
   useEffect(() => {
     setDeadlineInput(currentDeadline);
@@ -766,7 +851,7 @@ function AdminDashboard({ staffList, shiftsData, year, month, onChangeMonth, onN
             {currentDeadline && (
               <button
                 style={styles.btnSm("#EF4444", true)}
-                onClick={() => onRemoveDeadline(year, month)}
+                onClick={() => { if (window.confirm(`${year}年${month}月の提出期限を解除しますか？`)) onRemoveDeadline(year, month); }}
               >
                 解除
               </button>
@@ -775,7 +860,7 @@ function AdminDashboard({ staffList, shiftsData, year, month, onChangeMonth, onN
           {currentDeadline && (
             <div style={{ fontSize: 13, color: "#475569", marginTop: 8 }}>
               現在の期限: <strong>{currentDeadline}</strong>
-              {new Date(currentDeadline) < new Date(new Date().toDateString())
+              {currentDeadline < todayStr
                 ? <span style={{ color: "#EF4444", marginLeft: 8 }}>（期限切れ — スタッフは編集不可）</span>
                 : <span style={{ color: "#10B981", marginLeft: 8 }}>（受付中）</span>
               }
@@ -821,6 +906,8 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
     if (editAction === "work") {
       updated[d] = "work";
     } else if (editAction === "clear") {
+      if (!updated[d]) return; // nothing to remove
+      if (!window.confirm(`${month}月${d}日のこのスタッフのシフトを削除します。よろしいですか？`)) return;
       delete updated[d];
     }
     onSaveShift(staffId, year, month, updated);
@@ -880,6 +967,7 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
               {actionButtons.map((ab) => (
                 <button
                   key={ab.key}
+                  aria-pressed={editAction === ab.key}
                   style={{
                     padding: "8px 14px",
                     borderRadius: 8,
@@ -980,10 +1068,10 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
                         let cellPadding = "8px 0";
 
                         if (val === "work") {
-                          const overrideKey = `${group}_${d}_${staff.id}`;
+                          const overrideKey = ovKey(group, year, month, d, staff.id);
                           const isEvent = !!eventOverrides[overrideKey];
                           const overridden = !!parenOverrides[overrideKey];
-                          const hasParen = isOther ? !overridden : overridden;
+                          const hasParen = showParen(isOther, overridden);
                           const displayName = getLastName(staff);
                           cellContent = isEvent
                             ? `${displayName}(イベ)`
@@ -996,7 +1084,12 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
                         }
 
                         return (
-                          <td key={d} style={{
+                          <td key={d}
+                            role={canClick ? "button" : undefined}
+                            tabIndex={canClick ? 0 : undefined}
+                            aria-label={canClick ? `${getFullName(staff)} ${month}月${d}日` : undefined}
+                            onKeyDown={canClick ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); applyAction(staff.id, d); } } : undefined}
+                            style={{
                             textAlign: "center", padding: cellPadding,
                             borderBottom: "1px solid #F1F5F9",
                             background: cellBg,
@@ -1047,14 +1140,12 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
         if (shiftEntry.shifts[d] !== "work") return;
 
         // Skip if marked as event dispatch
-        const eventKey = `${viewGroup}_${d}_${staff.id}`;
-        if (eventOverrides[eventKey]) return;
+        if (eventOverrides[ovKey(viewGroup, year, month, d, staff.id)]) return;
 
         const displayName = getLastName(staff);
         const isOtherGroup = staff.group !== viewGroup;
-        const overrideKey = `${viewGroup}_${d}_${staff.id}`;
-        const overridden = !!parenOverrides[overrideKey];
-        const useParen = isOtherGroup ? !overridden : overridden;
+        const overridden = !!parenOverrides[ovKey(viewGroup, year, month, d, staff.id)];
+        const useParen = showParen(isOtherGroup, overridden);
 
         if (useParen) {
           secondary.push({ name: `(${displayName})`, staffId: staff.id, day: d, viewGroup });
@@ -1102,8 +1193,8 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
         const entry = entries[d];
         const dayClass = di === 0 ? "sun" : di === 6 ? "sat" : "";
         const names = entry ? [
-          ...entry.primary.map(e => `<span class="pdf-name">${e.name}</span>`),
-          ...entry.secondary.map(e => `<span class="pdf-name secondary">${e.name}</span>`)
+          ...entry.primary.map(e => `<span class="pdf-name">${escapeHtml(e.name)}</span>`),
+          ...entry.secondary.map(e => `<span class="pdf-name secondary">${escapeHtml(e.name)}</span>`)
         ].join("") : "";
         return `<td class="${dayClass}"><span class="pdf-daynum ${dayClass}">${d}</span>${names}</td>`;
       }).join("") + "</tr>"
@@ -1115,8 +1206,8 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
         <div class="pdf-contacts-list">
           ${contactList.map(c => `
             <div class="pdf-contact-item">
-              <span class="pdf-contact-name">${getLastName(c)}</span>
-              <span class="pdf-contact-phone">${c.phone}</span>
+              <span class="pdf-contact-name">${escapeHtml(getLastName(c))}</span>
+              <span class="pdf-contact-phone">${escapeHtml(c.phone)}</span>
             </div>
           `).join("")}
         </div>
@@ -1126,8 +1217,8 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
     return `
       <div class="pdf-page">
         <div class="pdf-header">
-          <div class="pdf-month">${monthStr}</div>
-          <div class="pdf-title">${title}</div>
+          <div class="pdf-month">${escapeHtml(monthStr)}</div>
+          <div class="pdf-title">${escapeHtml(title)}</div>
         </div>
         <table class="pdf-calendar">
           <thead><tr>${weekHeaders}</tr></thead>
@@ -1377,7 +1468,7 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
             {isConfirmed ? (
               <button
                 style={styles.btnSm("#EF4444", true)}
-                onClick={() => onUnconfirm(year, month)}
+                onClick={() => { if (window.confirm(`${year}年${month}月の確定を解除しますか？\nスタッフ画面からカレンダーが見えなくなります。`)) onUnconfirm(year, month); }}
               >
                 確定を解除
               </button>
@@ -1616,8 +1707,7 @@ function CalendarPage({ monthStr, title, year, month, days, entries, contacts, o
         const shiftEntry = shiftsData?.[`${staff.id}_${year}-${month}`];
         if (!shiftEntry) return;
         if (shiftEntry.shifts[d] !== "work") return;
-        const eventKey = `${viewGroup}_${d}_${staff.id}`;
-        if (eventOverrides[eventKey]) {
+        if (eventOverrides[ovKey(viewGroup, year, month, d, staff.id)]) {
           evStaff.push({ name: getLastName(staff), staffId: staff.id });
         }
       });
@@ -1749,8 +1839,10 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
   const [confirmPass, setConfirmPass] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async () => {
+    if (submitting) return;
     setError("");
     if (currentPass !== adminPass) {
       setError("現在のパスワードが違います");
@@ -1764,8 +1856,11 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
       setError("新しいパスワードが一致しません");
       return;
     }
-    await onSave(newPass);
-    setSuccess(true);
+    setSubmitting(true);
+    const ok = await onSave(newPass);
+    setSubmitting(false);
+    if (ok) setSuccess(true);
+    else setError("保存に失敗しました。通信状況を確認してもう一度お試しください。");
   };
 
   if (success) {
@@ -1802,10 +1897,11 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
 
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div>
-              <label style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
+              <label htmlFor="cp-current" style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
                 現在のパスワード
               </label>
               <input
+                id="cp-current"
                 type="password"
                 style={styles.input}
                 value={currentPass}
@@ -1814,10 +1910,11 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
               />
             </div>
             <div>
-              <label style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
+              <label htmlFor="cp-new" style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
                 新しいパスワード
               </label>
               <input
+                id="cp-new"
                 type="password"
                 style={styles.input}
                 value={newPass}
@@ -1826,10 +1923,11 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
               />
             </div>
             <div>
-              <label style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
+              <label htmlFor="cp-confirm" style={{ fontSize: 13, fontWeight: 600, color: "#475569", display: "block", marginBottom: 6 }}>
                 新しいパスワード（確認）
               </label>
               <input
+                id="cp-confirm"
                 type="password"
                 style={styles.input}
                 value={confirmPass}
@@ -1845,8 +1943,8 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
               </div>
             )}
 
-            <button style={{ ...styles.btn("#2563EB"), width: "100%", marginTop: 4 }} onClick={handleSubmit}>
-              パスワードを変更する
+            <button style={{ ...styles.btn(submitting ? "#94A3B8" : "#2563EB"), width: "100%", marginTop: 4, cursor: submitting ? "not-allowed" : "pointer" }} onClick={handleSubmit} disabled={submitting}>
+              {submitting ? "変更中..." : "パスワードを変更する"}
             </button>
           </div>
         </div>
@@ -1856,44 +1954,43 @@ function ChangePasswordPage({ adminPass, onSave, onBack }) {
 }
 
 // ─── STAFF MANAGEMENT ────────────────────────────────────
-function StaffManagePage({ staffList, groups, onSave, onBack }) {
-  const [list, setList] = useState(staffList);
+function StaffManagePage({ staffList, groups, onAddStaff, onUpdateStaff, onDeleteStaff, onBack }) {
   const [newLastName, setNewLastName] = useState("");
   const [newFirstName, setNewFirstName] = useState("");
   const [newPhone, setNewPhone] = useState("");
   const [newGroup, setNewGroup] = useState(groups[0]?.id || "");
+  const [addError, setAddError] = useState("");
   const [editId, setEditId] = useState(null);
   const [editLastName, setEditLastName] = useState("");
   const [editFirstName, setEditFirstName] = useState("");
   const [editPhone, setEditPhone] = useState("");
   const [editGroup, setEditGroup] = useState(groups[0]?.id || "");
+  const [editError, setEditError] = useState("");
 
   const addStaff = () => {
-    if (!newLastName.trim()) return;
     const lastName = newLastName.trim();
+    if (!lastName) { setAddError("苗字を入力してください"); return; }
+    if (!newGroup) { setAddError("店舗を選択してください"); return; }
     const firstName = newFirstName.trim();
-    const updated = [...list, {
+    onAddStaff({
       id: genId(),
       lastName,
       firstName,
       name: `${lastName} ${firstName}`.trim(), // legacy compatibility
       phone: newPhone.trim(),
       group: newGroup,
-    }];
-    setList(updated);
-    onSave(updated);
+    });
     setNewLastName("");
     setNewFirstName("");
     setNewPhone("");
+    setAddError("");
   };
 
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
 
   const deleteStaff = (id) => {
     if (confirmDeleteId === id) {
-      const updated = list.filter((s) => s.id !== id);
-      setList(updated);
-      onSave(updated);
+      onDeleteStaff(id);
       setConfirmDeleteId(null);
     } else {
       setConfirmDeleteId(id);
@@ -1902,6 +1999,7 @@ function StaffManagePage({ staffList, groups, onSave, onBack }) {
 
   const startEdit = (staff) => {
     setEditId(staff.id);
+    setEditError("");
     // Backward compat: if lastName not set, try to split old name field
     if (staff.lastName !== undefined) {
       setEditLastName(staff.lastName || "");
@@ -1917,18 +2015,20 @@ function StaffManagePage({ staffList, groups, onSave, onBack }) {
 
   const saveEdit = () => {
     const lastName = editLastName.trim();
+    if (!lastName) { setEditError("苗字を入力してください"); return; }
     const firstName = editFirstName.trim();
-    const updated = list.map((s) => s.id === editId ? {
-      ...s,
+    const orig = staffList.find((s) => s.id === editId) || {};
+    onUpdateStaff({
+      ...orig,
+      id: editId,
       lastName,
       firstName,
       name: `${lastName} ${firstName}`.trim(),
       phone: editPhone.trim(),
       group: editGroup,
-    } : s);
-    setList(updated);
-    onSave(updated);
+    });
     setEditId(null);
+    setEditError("");
   };
 
   return (
@@ -1970,6 +2070,7 @@ function StaffManagePage({ staffList, groups, onSave, onBack }) {
               </select>
               <button style={styles.btn("#2563EB")} onClick={addStaff}>追加</button>
             </div>
+            {addError && <div role="alert" style={{ color: "#EF4444", fontSize: 13 }}>{addError}</div>}
             <div style={{ fontSize: 12, color: "#64748B", marginTop: 2 }}>
               ※ PDFカレンダーには<strong>苗字のみ</strong>が表示されます
             </div>
@@ -1977,7 +2078,7 @@ function StaffManagePage({ staffList, groups, onSave, onBack }) {
         </div>
 
         {groups.map((gr) => {
-          const members = list.filter((s) => s.group === gr.id);
+          const members = staffList.filter((s) => s.group === gr.id);
           return (
             <div key={gr.id} style={{ marginBottom: 16 }}>
               <div style={{ fontSize: 14, fontWeight: 600, color: "#64748B", marginBottom: 8, paddingLeft: 4 }}>
@@ -2023,8 +2124,9 @@ function StaffManagePage({ staffList, groups, onSave, onBack }) {
                             ))}
                           </select>
                           <button style={styles.btnSm("#10B981")} onClick={saveEdit}>保存</button>
-                          <button style={styles.btnSm("#64748B", true)} onClick={() => setEditId(null)}>取消</button>
+                          <button style={styles.btnSm("#64748B", true)} onClick={() => { setEditId(null); setEditError(""); }}>取消</button>
                         </div>
+                        {editError && <div role="alert" style={{ color: "#EF4444", fontSize: 12 }}>{editError}</div>}
                       </div>
                     ) : (
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -2067,29 +2169,26 @@ function StaffManagePage({ staffList, groups, onSave, onBack }) {
 }
 
 // ─── GROUP MANAGEMENT ────────────────────────────────────
-function GroupManagePage({ groups, onSave, onBack }) {
-  const [list, setList] = useState(groups);
+function GroupManagePage({ groups, onAddGroup, onUpdateGroup, onDeleteGroup, onReorder, onBack }) {
   const [newName, setNewName] = useState("");
+  const [addError, setAddError] = useState("");
   const [editId, setEditId] = useState(null);
   const [editName, setEditName] = useState("");
 
   const addGroup = () => {
-    if (!newName.trim()) return;
-    const id = genId();
-    const maxOrder = list.reduce((max, g) => Math.max(max, g.sort_order || 0), 0);
-    const updated = [...list, { id, name: newName.trim(), sort_order: maxOrder + 1 }];
-    setList(updated);
-    onSave(updated);
+    const name = newName.trim();
+    if (!name) { setAddError("店舗グループ名を入力してください"); return; }
+    const maxOrder = groups.reduce((max, g) => Math.max(max, g.sort_order || 0), 0);
+    onAddGroup({ id: genId(), name, sort_order: maxOrder + 1 });
     setNewName("");
+    setAddError("");
   };
 
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
 
   const deleteGroup = (id) => {
     if (confirmDeleteId === id) {
-      const updated = list.filter((g) => g.id !== id);
-      setList(updated);
-      onSave(updated);
+      onDeleteGroup(id);
       setConfirmDeleteId(null);
     } else {
       setConfirmDeleteId(id);
@@ -2102,28 +2201,25 @@ function GroupManagePage({ groups, onSave, onBack }) {
   };
 
   const saveEdit = () => {
-    const updated = list.map((g) => g.id === editId ? { ...g, name: editName.trim() } : g);
-    setList(updated);
-    onSave(updated);
+    const name = editName.trim();
+    if (!name) return;
+    const orig = groups.find((g) => g.id === editId) || {};
+    onUpdateGroup({ ...orig, id: editId, name });
     setEditId(null);
   };
 
   const moveUp = (idx) => {
     if (idx === 0) return;
-    const updated = [...list];
+    const updated = [...groups];
     [updated[idx - 1], updated[idx]] = [updated[idx], updated[idx - 1]];
-    updated.forEach((g, i) => { g.sort_order = i + 1; });
-    setList(updated);
-    onSave(updated);
+    onReorder(updated.map((g, i) => ({ ...g, sort_order: i + 1 })));
   };
 
   const moveDown = (idx) => {
-    if (idx >= list.length - 1) return;
-    const updated = [...list];
+    if (idx >= groups.length - 1) return;
+    const updated = [...groups];
     [updated[idx], updated[idx + 1]] = [updated[idx + 1], updated[idx]];
-    updated.forEach((g, i) => { g.sort_order = i + 1; });
-    setList(updated);
-    onSave(updated);
+    onReorder(updated.map((g, i) => ({ ...g, sort_order: i + 1 })));
   };
 
   return (
@@ -2142,18 +2238,19 @@ function GroupManagePage({ groups, onSave, onBack }) {
             />
             <button style={styles.btn("#2563EB")} onClick={addGroup}>追加</button>
           </div>
+          {addError && <div role="alert" style={{ color: "#EF4444", fontSize: 13, marginTop: 8 }}>{addError}</div>}
         </div>
 
         <div style={{ fontSize: 14, fontWeight: 600, color: "#64748B", marginBottom: 8, paddingLeft: 4 }}>
-          登録済み店舗（{list.length}件）
+          登録済み店舗（{groups.length}件）
         </div>
 
-        {list.length === 0 ? (
+        {groups.length === 0 ? (
           <div style={{ ...styles.card, textAlign: "center", color: "#94A3B8", fontSize: 13 }}>
             店舗グループが登録されていません
           </div>
         ) : (
-          list.map((group, idx) => (
+          groups.map((group, idx) => (
             <div key={group.id} style={{ ...styles.card, marginBottom: 6, padding: "12px 16px" }}>
               {editId === group.id ? (
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -2176,9 +2273,9 @@ function GroupManagePage({ groups, onSave, onBack }) {
                         disabled={idx === 0}
                       >▲</button>
                       <button
-                        style={{ border: "none", background: "transparent", cursor: idx >= list.length - 1 ? "default" : "pointer", color: idx >= list.length - 1 ? "#E2E8F0" : "#64748B", fontSize: 12, padding: 0, fontFamily: "inherit" }}
+                        style={{ border: "none", background: "transparent", cursor: idx >= groups.length - 1 ? "default" : "pointer", color: idx >= groups.length - 1 ? "#E2E8F0" : "#64748B", fontSize: 12, padding: 0, fontFamily: "inherit" }}
                         onClick={() => moveDown(idx)}
-                        disabled={idx >= list.length - 1}
+                        disabled={idx >= groups.length - 1}
                       >▼</button>
                     </div>
                     <span style={{ fontSize: 15, fontWeight: 600 }}>{group.name}</span>
@@ -2261,13 +2358,11 @@ function StaffCalendarView({ staffList: initialStaffList, shiftsData: initialShi
         const shiftEntry = shiftsData[`${staff.id}_${year}-${month}`];
         if (!shiftEntry) return;
         if (shiftEntry.shifts[d] !== "work") return;
-        const eventKey = `${viewGroup}_${d}_${staff.id}`;
-        if (eventOverrides[eventKey]) return;
+        if (eventOverrides[ovKey(viewGroup, year, month, d, staff.id)]) return;
         const displayName = getLastName(staff);
         const isOtherGroup = staff.group !== viewGroup;
-        const overrideKey = `${viewGroup}_${d}_${staff.id}`;
-        const overridden = !!parenOverrides[overrideKey];
-        const useParen = isOtherGroup ? !overridden : overridden;
+        const overridden = !!parenOverrides[ovKey(viewGroup, year, month, d, staff.id)];
+        const useParen = showParen(isOtherGroup, overridden);
         if (useParen) {
           secondary.push({ name: `(${displayName})`, staffId: staff.id, day: d, viewGroup });
         } else {
@@ -2433,131 +2528,224 @@ export default function App() {
     })();
   }, []);
 
-  const saveStaff = useCallback(async (list) => {
-    setStaffList(list);
+  const addStaff = useCallback(async (staff) => {
+    setStaffList((prev) => [...prev, staff]);
     try {
-      // Upsert all current staff
-      if (list.length > 0) {
-        await api.upsert("staff", list.map((s) => ({
-          id: s.id, last_name: s.lastName || s.name, first_name: s.firstName || "", phone: s.phone || "", group: s.group,
-        })));
-      }
-      // Delete staff not in the new list
-      const currentIds = list.map((s) => s.id);
-      const dbStaff = await api.get("staff");
-      const toDelete = dbStaff.filter((r) => !currentIds.includes(r.id));
-      for (const s of toDelete) {
-        await api.del("staff", `id=eq.${s.id}`);
-      }
-    } catch (e) { console.error("Save staff error:", e); }
+      await api.post("staff", {
+        id: staff.id, last_name: staff.lastName, first_name: staff.firstName || "",
+        phone: staff.phone || "", group: staff.group,
+      });
+      notify("スタッフを追加しました", "success");
+    } catch (e) {
+      console.error("Add staff error:", e);
+      setStaffList((prev) => prev.filter((s) => s.id !== staff.id)); // rollback
+      notify("スタッフの追加に失敗しました", "error");
+    }
+  }, []);
+
+  const updateStaff = useCallback(async (staff) => {
+    let prev;
+    setStaffList((cur) => cur.map((s) => { if (s.id === staff.id) { prev = s; return staff; } return s; }));
+    try {
+      await api.patch("staff", `id=eq.${staff.id}`, {
+        last_name: staff.lastName, first_name: staff.firstName || "",
+        phone: staff.phone || "", group: staff.group,
+      });
+      notify("スタッフ情報を更新しました", "success");
+    } catch (e) {
+      console.error("Update staff error:", e);
+      if (prev) setStaffList((cur) => cur.map((s) => s.id === staff.id ? prev : s)); // rollback
+      notify("スタッフ情報の更新に失敗しました", "error");
+    }
+  }, []);
+
+  const deleteStaff = useCallback(async (id) => {
+    let removed;
+    setStaffList((cur) => { removed = cur.find((s) => s.id === id); return cur.filter((s) => s.id !== id); });
+    try {
+      await api.del("staff", `id=eq.${id}`);
+      notify("スタッフを削除しました", "success");
+    } catch (e) {
+      console.error("Delete staff error:", e);
+      if (removed) setStaffList((cur) => [...cur, removed]); // rollback
+      notify("スタッフの削除に失敗しました", "error");
+    }
   }, []);
 
   const saveAdminPass = useCallback(async (newPass) => {
+    const prev = adminPass;
     setAdminPass(newPass);
     try {
       await api.patch("admin_settings", "key=eq.password", { value: newPass });
-    } catch (e) { console.error("Save pass error:", e); }
+      return true;
+    } catch (e) {
+      console.error("Save pass error:", e);
+      setAdminPass(prev); // rollback so the in-memory password matches the DB
+      return false;
+    }
+  }, [adminPass]);
+
+  const addGroup = useCallback(async (group) => {
+    setGroups((prev) => [...prev, group]);
+    try {
+      await api.post("groups", { id: group.id, name: group.name, sort_order: group.sort_order || 0 });
+      notify("店舗グループを追加しました", "success");
+    } catch (e) {
+      console.error("Add group error:", e);
+      setGroups((prev) => prev.filter((g) => g.id !== group.id)); // rollback
+      notify("店舗グループの追加に失敗しました", "error");
+    }
   }, []);
 
-  const saveGroups = useCallback(async (list) => {
-    setGroups(list);
+  const updateGroup = useCallback(async (group) => {
+    let prev;
+    setGroups((cur) => cur.map((g) => { if (g.id === group.id) { prev = g; return group; } return g; }));
     try {
-      if (list.length > 0) {
-        await api.upsert("groups", list.map((g) => ({
-          id: g.id, name: g.name, sort_order: g.sort_order || 0,
-        })));
-      }
-      const dbGroups = await api.get("groups");
-      const currentIds = list.map((g) => g.id);
-      const toDelete = dbGroups.filter((r) => !currentIds.includes(r.id));
-      for (const g of toDelete) {
-        await api.del("groups", `id=eq.${g.id}`);
-      }
-    } catch (e) { console.error("Save groups error:", e); }
+      await api.patch("groups", `id=eq.${group.id}`, { name: group.name, sort_order: group.sort_order || 0 });
+      notify("店舗グループを更新しました", "success");
+    } catch (e) {
+      console.error("Update group error:", e);
+      if (prev) setGroups((cur) => cur.map((g) => g.id === group.id ? prev : g)); // rollback
+      notify("店舗グループの更新に失敗しました", "error");
+    }
+  }, []);
+
+  const deleteGroup = useCallback(async (id) => {
+    let removed;
+    setGroups((cur) => { removed = cur.find((g) => g.id === id); return cur.filter((g) => g.id !== id); });
+    try {
+      await api.del("groups", `id=eq.${id}`);
+      notify("店舗グループを削除しました", "success");
+    } catch (e) {
+      console.error("Delete group error:", e);
+      if (removed) setGroups((cur) => [...cur, removed]); // rollback
+      notify("店舗グループの削除に失敗しました", "error");
+    }
+  }, []);
+
+  const reorderGroups = useCallback(async (list) => {
+    let prev;
+    setGroups((cur) => { prev = cur; return list; });
+    try {
+      await api.upsert("groups", list.map((g) => ({ id: g.id, name: g.name, sort_order: g.sort_order || 0 })));
+    } catch (e) {
+      console.error("Reorder groups error:", e);
+      if (prev) setGroups(prev); // rollback
+      notify("並び替えの保存に失敗しました", "error");
+    }
   }, []);
 
   const saveDeadline = useCallback(async (y, m, dateStr) => {
     const key = `${y}-${m}`;
-    const updated = { ...deadlines, [key]: dateStr };
-    setDeadlines(updated);
+    const prev = deadlines;
+    setDeadlines({ ...deadlines, [key]: dateStr });
     try {
       await api.upsert("shift_deadlines", { year: y, month: m, deadline_date: dateStr });
-    } catch (e) { console.error("Save deadline error:", e); }
+      notify("提出期限を設定しました", "success");
+    } catch (e) {
+      console.error("Save deadline error:", e);
+      setDeadlines(prev); // rollback
+      notify("提出期限の保存に失敗しました", "error");
+    }
   }, [deadlines]);
 
   const removeDeadline = useCallback(async (y, m) => {
     const key = `${y}-${m}`;
+    const prev = deadlines;
     const updated = { ...deadlines };
     delete updated[key];
     setDeadlines(updated);
     try {
       await api.del("shift_deadlines", `year=eq.${y}&month=eq.${m}`);
-    } catch (e) { console.error("Remove deadline error:", e); }
+      notify("提出期限を解除しました", "success");
+    } catch (e) {
+      console.error("Remove deadline error:", e);
+      setDeadlines(prev); // rollback
+      notify("提出期限の解除に失敗しました", "error");
+    }
   }, [deadlines]);
 
   const isDeadlinePassed = useCallback((y, m) => {
-    const key = `${y}-${m}`;
-    const dl = deadlines[key];
+    const dl = deadlines[`${y}-${m}`];
     if (!dl) return false;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return new Date(dl) < today;
+    // Compare YYYY-MM-DD strings to avoid timezone-dependent Date parsing
+    const t = new Date();
+    const todayStr = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+    return dl < todayStr;
   }, [deadlines]);
 
   const deleteShift = useCallback(async (staffId, y, m) => {
     const key = `${staffId}_${y}-${m}`;
-    setShiftsData((prev) => {
-      const updated = { ...prev };
-      delete updated[key];
-      return updated;
-    });
+    let removed;
+    setShiftsData((prev) => { removed = prev[key]; const updated = { ...prev }; delete updated[key]; return updated; });
     try {
       await api.del("shifts", `staff_id=eq.${staffId}&year=eq.${y}&month=eq.${m}`);
-    } catch (e) { console.error("Delete shift error:", e); }
+    } catch (e) {
+      console.error("Delete shift error:", e);
+      if (removed) setShiftsData((prev) => ({ ...prev, [key]: removed })); // rollback
+      notify("シフトの削除に失敗しました", "error");
+    }
   }, []);
 
   const confirmShift = useCallback(async (y, m) => {
     const key = `${y}-${m}`;
-    const now = new Date().toISOString();
-    setConfirmations((prev) => ({ ...prev, [key]: now }));
+    const nowIso = new Date().toISOString();
+    let prev;
+    setConfirmations((p) => { prev = p; return { ...p, [key]: nowIso }; });
     try {
-      await api.upsert("shift_confirmations", { year: y, month: m, confirmed_at: now });
-    } catch (e) { console.error("Confirm shift error:", e); }
+      await api.upsert("shift_confirmations", { year: y, month: m, confirmed_at: nowIso });
+      notify("シフトを確定しました", "success");
+    } catch (e) {
+      console.error("Confirm shift error:", e);
+      if (prev) setConfirmations(prev); // rollback
+      notify("シフトの確定に失敗しました", "error");
+    }
   }, []);
 
   const unconfirmShift = useCallback(async (y, m) => {
     const key = `${y}-${m}`;
-    setConfirmations((prev) => {
-      const updated = { ...prev };
-      delete updated[key];
-      return updated;
-    });
+    let prev;
+    setConfirmations((p) => { prev = p; const updated = { ...p }; delete updated[key]; return updated; });
     try {
       await api.del("shift_confirmations", `year=eq.${y}&month=eq.${m}`);
-    } catch (e) { console.error("Unconfirm shift error:", e); }
+      notify("確定を解除しました", "success");
+    } catch (e) {
+      console.error("Unconfirm shift error:", e);
+      if (prev) setConfirmations(prev); // rollback
+      notify("確定解除に失敗しました", "error");
+    }
   }, []);
 
   const saveShift = useCallback(async (staffId, y, m, shifts) => {
     const key = `${staffId}_${y}-${m}`;
     const hasShifts = Object.keys(shifts).length > 0;
-    setShiftsData((prev) => {
-      if (!hasShifts) {
-        const updated = { ...prev };
-        delete updated[key];
-        return updated;
-      }
-      return {
-        ...prev,
-        [key]: { staffId, year: y, month: m, shifts, submittedAt: new Date().toISOString() },
-      };
+    let prev;
+    setShiftsData((cur) => {
+      prev = cur[key];
+      if (!hasShifts) { const updated = { ...cur }; delete updated[key]; return updated; }
+      return { ...cur, [key]: { staffId, year: y, month: m, shifts, submittedAt: new Date().toISOString() } };
     });
     try {
-      // Always delete first, then insert if there are shifts
-      await api.del("shifts", `staff_id=eq.${staffId}&year=eq.${y}&month=eq.${m}`);
+      const filter = `staff_id=eq.${staffId}&year=eq.${y}&month=eq.${m}`;
       if (hasShifts) {
-        await api.post("shifts", { staff_id: staffId, year: y, month: m, shifts, submitted_at: new Date().toISOString() });
+        // Atomic update-in-place: never delete-before-write, so a failed write cannot lose existing data.
+        const existing = await api.get("shifts", filter);
+        const payload = { shifts, submitted_at: new Date().toISOString() };
+        if (existing.length > 0) {
+          await api.patch("shifts", filter, payload);
+        } else {
+          await api.post("shifts", { staff_id: staffId, year: y, month: m, ...payload });
+        }
+      } else {
+        await api.del("shifts", filter);
       }
-    } catch (e) { console.error("Save shift error:", e); }
+      return true;
+    } catch (e) {
+      console.error("Save shift error:", e);
+      setShiftsData((cur) => { const updated = { ...cur }; if (prev) updated[key] = prev; else delete updated[key]; return updated; }); // rollback
+      notify("シフトの保存に失敗しました。通信状況を確認して、もう一度お試しください。", "error");
+      return false;
+    }
   }, []);
 
   const changeMonth = useCallback((y, m) => {
@@ -2566,31 +2754,47 @@ export default function App() {
   }, []);
 
   const toggleParen = useCallback(async (viewGroup, day, staffId) => {
-    const key = `${viewGroup}_${day}_${staffId}`;
-    const updated = { ...parenOverrides };
-    if (updated[key]) {
-      delete updated[key];
-      try { await api.del("paren_overrides", `view_group=eq.${viewGroup}&day=eq.${day}&staff_id=eq.${staffId}`); } catch (e) { console.error(e); }
-    } else {
-      updated[key] = true;
-      try { await api.post("paren_overrides", { view_group: viewGroup, day, staff_id: staffId }); } catch (e) { console.error(e); }
-    }
+    const key = ovKey(viewGroup, year, month, day, staffId);
+    const snapshot = parenOverrides;
+    const exists = !!snapshot[key];
+    const updated = { ...snapshot };
+    if (exists) delete updated[key]; else updated[key] = true;
     setParenOverrides(updated);
-  }, [parenOverrides]);
+    try {
+      if (exists) {
+        await api.del("paren_overrides", `view_group=eq.${viewGroup}&day=eq.${day}&staff_id=eq.${staffId}&year=eq.${year}&month=eq.${month}`);
+      } else {
+        await api.post("paren_overrides", { view_group: viewGroup, day, staff_id: staffId, year, month });
+      }
+    } catch (e) {
+      console.error("Toggle paren error:", e);
+      setParenOverrides(snapshot); // rollback
+      notify("括弧表示の変更に失敗しました", "error");
+    }
+  }, [parenOverrides, year, month]);
 
   const toggleEvent = useCallback(async (viewGroup, day, staffId) => {
-    const updated = { ...eventOverrides };
-    const currentKey = `${viewGroup}_${day}_${staffId}`;
-    if (updated[currentKey]) {
-      // Remove for all groups
-      groups.forEach((gr) => { delete updated[`${gr.id}_${day}_${staffId}`]; });
-      try { await api.del("event_overrides", `day=eq.${day}&staff_id=eq.${staffId}&year=eq.${year}&month=eq.${month}`); } catch (e) { console.error(e); }
+    const snapshot = eventOverrides;
+    const updated = { ...snapshot };
+    const currentKey = ovKey(viewGroup, year, month, day, staffId);
+    const exists = !!updated[currentKey];
+    if (exists) {
+      groups.forEach((gr) => { delete updated[ovKey(gr.id, year, month, day, staffId)]; }); // remove for all groups
     } else {
-      // Add for all groups
-      groups.forEach((gr) => { updated[`${gr.id}_${day}_${staffId}`] = true; });
-      try { await api.upsert("event_overrides", { day, staff_id: staffId, year, month }); } catch (e) { console.error(e); }
+      groups.forEach((gr) => { updated[ovKey(gr.id, year, month, day, staffId)] = true; }); // add for all groups
     }
     setEventOverrides(updated);
+    try {
+      if (exists) {
+        await api.del("event_overrides", `day=eq.${day}&staff_id=eq.${staffId}&year=eq.${year}&month=eq.${month}`);
+      } else {
+        await api.upsert("event_overrides", { day, staff_id: staffId, year, month });
+      }
+    } catch (e) {
+      console.error("Toggle event error:", e);
+      setEventOverrides(snapshot); // rollback
+      notify("イベント設定の変更に失敗しました", "error");
+    }
   }, [eventOverrides, year, month, groups]);
 
   if (loading) {
@@ -2651,8 +2855,9 @@ export default function App() {
           existingShifts={getExistingShifts()}
           onChangeMonth={(y, m) => changeMonth(y, m)}
           onSubmit={async (shifts) => {
-            await saveShift(selectedStaff.id, year, month, shifts);
-            setPage("complete");
+            const ok = await saveShift(selectedStaff.id, year, month, shifts);
+            if (ok) setPage("complete");
+            return ok;
           }}
           onBack={() => setPage("staffSelect")}
           deadline={deadlines[`${year}-${month}`] || null}
@@ -2741,7 +2946,9 @@ export default function App() {
         <StaffManagePage
           staffList={staffList}
           groups={groups}
-          onSave={saveStaff}
+          onAddStaff={addStaff}
+          onUpdateStaff={updateStaff}
+          onDeleteStaff={deleteStaff}
           onBack={() => setPage("adminDash")}
         />
       )}
@@ -2749,7 +2956,10 @@ export default function App() {
       {page === "groupManage" && (
         <GroupManagePage
           groups={groups}
-          onSave={saveGroups}
+          onAddGroup={addGroup}
+          onUpdateGroup={updateGroup}
+          onDeleteGroup={deleteGroup}
+          onReorder={reorderGroups}
           onBack={() => setPage("adminDash")}
         />
       )}
@@ -2761,6 +2971,8 @@ export default function App() {
           onBack={() => setPage("adminDash")}
         />
       )}
+
+      <ToastContainer />
     </div>
   );
 }
