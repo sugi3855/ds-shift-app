@@ -12,10 +12,68 @@ const DEFAULT_ADMIN_PASS = "admin1234";
 const genId = () => Math.random().toString(36).slice(2, 10);
 const getDaysInMonth = (y, m) => new Date(y, m, 0).getDate();
 const getDayOfWeek = (y, m, d) => ["日", "月", "火", "水", "木", "金", "土"][new Date(y, m - 1, d).getDay()];
+
+// ─── Japanese national holidays (祝日) ───────────────────
+// 春分・秋分は国立天文台の公定値、その他は計算（ハッピーマンデー等）。
+// 振替休日・国民の休日も自動算出。判定ロジックは2025/2026の公式祝日と一致を確認済み。
+const _SHUNBUN = { 2024: 20, 2025: 20, 2026: 20, 2027: 21, 2028: 20, 2029: 20, 2030: 20 };
+const _SHUUBUN = { 2024: 22, 2025: 23, 2026: 23, 2027: 23, 2028: 22, 2029: 23, 2030: 23 };
+const _nthMonday = (y, m, n) => {
+  const firstDow = new Date(y, m - 1, 1).getDay();
+  return 1 + ((8 - firstDow) % 7) + (n - 1) * 7;
+};
+const _holidayCache = {};
+const _buildHolidays = (year) => {
+  if (_holidayCache[year]) return _holidayCache[year];
+  const h = {};
+  const set = (m, d, name) => { h[`${m}-${d}`] = name; };
+  set(1, 1, "元日");
+  set(1, _nthMonday(year, 1, 2), "成人の日");
+  set(2, 11, "建国記念の日");
+  set(2, 23, "天皇誕生日");
+  set(3, _SHUNBUN[year] || 20, "春分の日");
+  set(4, 29, "昭和の日");
+  set(5, 3, "憲法記念日");
+  set(5, 4, "みどりの日");
+  set(5, 5, "こどもの日");
+  set(7, _nthMonday(year, 7, 3), "海の日");
+  set(8, 11, "山の日");
+  set(9, _nthMonday(year, 9, 3), "敬老の日");
+  set(9, _SHUUBUN[year] || 23, "秋分の日");
+  set(10, _nthMonday(year, 10, 2), "スポーツの日");
+  set(11, 3, "文化の日");
+  set(11, 23, "勤労感謝の日");
+  // 振替休日: 日曜と重なった祝日 → 翌日以降の最初の非祝日
+  Object.keys(h).forEach((k) => {
+    const [m, d] = k.split("-").map(Number);
+    if (new Date(year, m - 1, d).getDay() === 0) {
+      let nd = new Date(year, m - 1, d + 1);
+      while (h[`${nd.getMonth() + 1}-${nd.getDate()}`]) nd = new Date(year, nd.getMonth(), nd.getDate() + 1);
+      h[`${nd.getMonth() + 1}-${nd.getDate()}`] = "振替休日";
+    }
+  });
+  // 国民の休日: 祝日に挟まれた平日(日曜以外)
+  for (let mm = 1; mm <= 12; mm++) {
+    const dim = new Date(year, mm, 0).getDate();
+    for (let dd = 1; dd <= dim; dd++) {
+      if (h[`${mm}-${dd}`]) continue;
+      if (new Date(year, mm - 1, dd).getDay() === 0) continue;
+      const prev = new Date(year, mm - 1, dd - 1);
+      const next = new Date(year, mm - 1, dd + 1);
+      if (h[`${prev.getMonth() + 1}-${prev.getDate()}`] && h[`${next.getMonth() + 1}-${next.getDate()}`]) {
+        h[`${mm}-${dd}`] = "国民の休日";
+      }
+    }
+  }
+  _holidayCache[year] = h;
+  return h;
+};
+const getHoliday = (y, m, d) => _buildHolidays(y)[`${m}-${d}`] || null;
+
 const getDayColor = (y, m, d) => {
   const dow = new Date(y, m - 1, d).getDay();
-  if (dow === 0) return "#EF4444";
-  if (dow === 6) return "#2563EB";
+  if (dow === 0 || getHoliday(y, m, d)) return "#EF4444"; // 日曜・祝日
+  if (dow === 6) return "#2563EB"; // 土曜
   return "#374151";
 };
 const isWeekend = (y, m, d) => {
@@ -580,12 +638,14 @@ function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, 
               const val = shifts[d];
               const st = val ? SHIFT_TYPES[val] : null;
               const weekend = isWeekend(year, month, d);
+              const hol = getHoliday(year, month, d);
               return (
                 <button
                   key={d}
                   onClick={() => toggle(d)}
                   aria-pressed={!!val}
-                  aria-label={`${month}月${d}日（${getDayOfWeek(year, month, d)}）${val ? "出勤" : "未入力"}`}
+                  aria-label={`${month}月${d}日（${getDayOfWeek(year, month, d)}）${hol ? hol + " " : ""}${val ? "出勤" : "未入力"}`}
+                  title={hol || undefined}
                   style={{
                     display: "flex",
                     flexDirection: "column",
@@ -594,7 +654,7 @@ function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, 
                     padding: "8px 2px",
                     borderRadius: 8,
                     border: val ? `2px solid ${st.color}` : "1.5px solid #E2E8F0",
-                    background: val ? st.bg : weekend ? "#FAFAFA" : "#FFFFFF",
+                    background: val ? st.bg : hol ? "#FEF2F2" : weekend ? "#FAFAFA" : "#FFFFFF",
                     cursor: isLocked ? "default" : "pointer",
                     fontFamily: "inherit",
                     transition: "all 0.1s",
@@ -605,6 +665,7 @@ function ShiftInputPage({ staff, year, month, existingShifts, onSubmit, onBack, 
                   <span style={{ fontSize: 16, fontWeight: 700, color: st?.color || "transparent", marginTop: 2 }}>
                     {st?.emoji || "ー"}
                   </span>
+                  {hol && <span style={{ fontSize: 8, fontWeight: 600, color: "#C00000", lineHeight: 1, marginTop: 2, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{hol}</span>}
                 </button>
               );
             })}
@@ -1016,15 +1077,16 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
                     const dow = getDayOfWeek(year, month, d);
                     const col = getDayColor(year, month, d);
                     const we = isWeekend(year, month, d);
+                    const hol = getHoliday(year, month, d);
                     return (
-                      <th key={d} style={{
+                      <th key={d} title={hol || undefined} style={{
                         padding: "6px 0", textAlign: "center",
                         borderBottom: "2px solid #E2E8F0",
-                        background: we ? "#F8FAFC" : "#F1F5F9",
+                        background: hol ? "#FEF2F2" : we ? "#F8FAFC" : "#F1F5F9",
                         minWidth: 36, fontWeight: 600,
                       }}>
                         <div style={{ color: col, fontSize: 13 }}>{d}</div>
-                        <div style={{ color: col, fontSize: 10, opacity: 0.7 }}>{dow}</div>
+                        <div style={{ color: col, fontSize: 10, opacity: 0.7 }}>{hol ? "祝" : dow}</div>
                       </th>
                     );
                   })}
@@ -1035,6 +1097,7 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
                   const key = `${staff.id}_${year}-${month}`;
                   const shiftEntry = shiftsData[key];
                   const shifts = shiftEntry?.shifts || {};
+                  const workDays = Object.values(shifts).filter((v) => v === "work").length;
                   const isOther = staff.group !== group;
                   const bgColor = idx % 2 === 0 ? "#FFFFFF" : "#FAFBFC";
                   return (
@@ -1052,6 +1115,9 @@ function GroupCalendar({ group, groups, staffList, shiftsData, year, month, onCh
                         {!shiftEntry && (
                           <span style={{ ...styles.badge("#F59E0B"), marginLeft: 6, fontSize: 10 }}>未提出</span>
                         )}
+                        <div style={{ fontSize: 11, fontWeight: 600, color: workDays > 0 ? "#2563EB" : "#94A3B8", marginTop: 3 }}>
+                          出勤 {workDays}日
+                        </div>
                       </td>
                       {Array.from({ length: days }, (_, i) => {
                         const d = i + 1;
@@ -1191,12 +1257,14 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
       "<tr>" + week.map((d, di) => {
         if (d === null) return '<td class="empty-day"></td>';
         const entry = entries[d];
-        const dayClass = di === 0 ? "sun" : di === 6 ? "sat" : "";
+        const hol = getHoliday(year, month, d);
+        const dayClass = (di === 0 || hol) ? "sun" : di === 6 ? "sat" : "";
+        const holHtml = hol ? `<span class="pdf-holiday">${escapeHtml(hol)}</span>` : "";
         const names = entry ? [
           ...entry.primary.map(e => `<span class="pdf-name">${escapeHtml(e.name)}</span>`),
           ...entry.secondary.map(e => `<span class="pdf-name secondary">${escapeHtml(e.name)}</span>`)
         ].join("") : "";
-        return `<td class="${dayClass}"><span class="pdf-daynum ${dayClass}">${d}</span>${names}</td>`;
+        return `<td class="${dayClass}"><span class="pdf-daynum ${dayClass}">${d}</span>${holHtml}${names}</td>`;
       }).join("") + "</tr>"
     ).join("");
 
@@ -1359,6 +1427,16 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
     .pdf-name.secondary {
       color: #555;
       font-weight: 400;
+    }
+    .pdf-holiday {
+      display: block;
+      font-size: 6pt;
+      font-weight: 600;
+      color: #C00000;
+      line-height: 1.05;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .pdf-contacts {
       margin-top: 2mm;
@@ -1629,6 +1707,16 @@ function PDFCalendarPage({ staffList, shiftsData, year, month, onChangeMonth, on
             color: #555;
             font-weight: 400;
           }
+          .pdf-holiday {
+            display: block;
+            font-size: 6pt;
+            font-weight: 600;
+            color: #C00000;
+            line-height: 1.05;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
           .pdf-contacts {
             margin-top: 2mm;
             padding: 2mm 4mm;
@@ -1758,11 +1846,13 @@ function CalendarPage({ monthStr, title, year, month, days, entries, contacts, o
                 }
                 const entry = entries[d];
                 const hasAny = entry && (entry.primary.length > 0 || entry.secondary.length > 0);
-                const dayClass = di === 0 ? "sun" : di === 6 ? "sat" : "";
+                const hol = getHoliday(year, month, d);
+                const dayClass = (di === 0 || hol) ? "sun" : di === 6 ? "sat" : "";
 
                 return (
                   <td key={di} className={dayClass}>
                     <span className={`pdf-daynum ${dayClass}`}>{d}</span>
+                    {hol && <span className="pdf-holiday">{hol}</span>}
                     {hasAny && (
                       <>
                         {entry.primary.map((e, i) => (
@@ -2443,6 +2533,7 @@ function StaffCalendarView({ staffList: initialStaffList, shiftsData: initialShi
               .pdf-daynum.sat { color: #0070C0; }
               .pdf-name { display: block; font-size: 8pt; font-weight: 500; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
               .pdf-name.secondary { color: #555; font-weight: 400; }
+              .pdf-holiday { display: block; font-size: 6pt; font-weight: 600; color: #C00000; line-height: 1.05; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .pdf-contacts { margin-top: 2mm; padding: 2mm 4mm; border: 1px solid #333; background: #FAFAFA; }
               .pdf-contacts-title { font-size: 10pt; font-weight: 700; margin-bottom: 1.5mm; }
               .pdf-contacts-list { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1mm 4mm; font-size: 9pt; }
